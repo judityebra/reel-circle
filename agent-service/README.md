@@ -169,6 +169,18 @@ LANGSMITH_API_KEY=...
 
 The adapter is tested against a fake client, so CI never calls LangSmith.
 
+### Reliability with the real model
+
+`uv run reel-eval --reliability --k 5` plays every scenario without injected failures five times with
+the configured chat model (AGENT_MODEL or OPENAI_API_KEY) instead of rules and scripts, and prints each
+scenario's passes, **pass@k** (the share of scenarios that passed at least once) and **pass^k** (the
+share that passed every time), and the run cost from the tokens used. Prices for OpenAI's GPT-4.1
+family are built in; for any other model set `REEL_EVAL_PRICE_PER_MILLION="<input>,<output>"` (US dollars
+per million tokens), otherwise the cost is reported as unknown with the token counts. With
+`--langsmith` the same run is one LangSmith experiment with k repetitions, with pass@k and pass^k as
+summary scores. Without a configured model the command says it skipped and succeeds. It calls a paid
+model, so it is not part of CI.
+
 ## Tracing
 
 LangSmith tracing is off by default. Set these to trace every node of every turn:
