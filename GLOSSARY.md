@@ -81,3 +81,11 @@ _Avoid_: Fallback (on its own; see Relaxation), degradation
 **Successful turn**:
 A turn with no hard-constraint violations, every earlier exclusion still in force, pauses exactly where the scenario expects, at least one movie or a relaxation or an honest "nothing fits", and within the step limit. A scenario passes only when every turn succeeds.
 _Avoid_: Correct answer, pass (without saying turn or scenario)
+
+**Grounded explanation**:
+An explanation whose every claim about the movie (genre, mood, runtime, year, language, platform, people, awards) is supported by the movie's metadata. Claims about the ranking itself are not checked.
+_Avoid_: Faithful, accurate, hallucination-free
+
+**Judge**:
+A model that decides whether an explanation is grounded. It is trusted only when its verdicts agree with a person's labels well beyond chance (Cohen's kappa of 0.6 or more).
+_Avoid_: Grader, evaluator (an evaluator is plain code)
