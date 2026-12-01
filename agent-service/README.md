@@ -181,6 +181,30 @@ per million tokens), otherwise the cost is reported as unknown with the token co
 summary scores. Without a configured model the command says it skipped and succeeds. It calls a paid
 model, so it is not part of CI.
 
+### Grounded explanations (LLM judge)
+
+A judge model checks that an explanation only states facts present in the movie's metadata, and is
+trusted only when it agrees with a person: Cohen's kappa against human labels of 0.6 or more, otherwise
+its report says UNRELIABLE.
+
+```bash
+uv run reel-grounding build   # evals/grounding/cases.json: 60 cases (see below)
+uv run reel-grounding label   # label each case y/n; saved to evals/grounding/labels.json, resumable
+uv run reel-grounding judge   # kappa against the labels, and the agent's explanations judged grounded
+```
+
+Today's explanations are templates built from metadata, so the cases mix 20 agent explanations as they
+are, 20 with a true sentence added (runtime, year, platform, director) and 20 with a false one (a genre,
+runtime, year, language or platform the metadata contradicts, or an invented award); the labelling CLI
+never shows which is which. The judge is configured apart from the agent's model, for example a larger
+model on Groq's free tier:
+
+```bash
+JUDGE_MODEL=openai:openai/gpt-oss-120b
+JUDGE_BASE_URL=https://api.groq.com/openai/v1
+JUDGE_API_KEY=...
+```
+
 ## Tracing
 
 LangSmith tracing is off by default. Set these to trace every node of every turn:

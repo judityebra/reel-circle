@@ -24,6 +24,7 @@ dependencies = [
 
 [project.scripts]
 reel-eval = "reel_circle_agent.evaluation.cli:main"
+reel-grounding = "reel_circle_agent.evaluation.grounding_cli:main"
 
 [build-system]
 requires = ["uv_build>=0.11.26,<0.12.0"]
