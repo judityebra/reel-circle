@@ -152,6 +152,23 @@ movie, a pause or an honest nothing-fits.
   every gating count; if it fails for any other reason it fails CI, and once it passes the scorecard
   says to remove the marker. Today three parser gaps are tracked this way (#33).
 
+### LangSmith experiments
+
+`uv run reel-eval --langsmith` prints the local scorecard, then uploads the scenarios to the LangSmith
+dataset `reel-circle-agent-scenarios` (one example per scenario, matched by scenario id, so running it
+again updates changed scenarios, adds new ones and deletes removed ones) and runs an experiment named
+`reel-eval-<commit>`. Each example replays its scenario through the same runner as the scorecard, so
+the scores match it: `scenario_passed` and one score per evaluator (the share of turns it passed) per
+example, and the gating `scenario_pass_rate` as a summary score. Compare experiments in LangSmith to see
+what a commit changed. It needs:
+
+```bash
+LANGSMITH_API_KEY=...
+# optional: LANGSMITH_ENDPOINT (EU or self-hosted), LANGSMITH_WORKSPACE_ID
+```
+
+The adapter is tested against a fake client, so CI never calls LangSmith.
+
 ## Tracing
 
 LangSmith tracing is off by default. Set these to trace every node of every turn:

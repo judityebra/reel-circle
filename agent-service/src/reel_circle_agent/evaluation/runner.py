@@ -18,11 +18,13 @@ fails any other way it fails the gate, and if it starts passing the scorecard sa
 Runs are deterministic: no chat model, embedding provider, Qdrant, storage or tracing. The runner
 clears those environment variables while it runs (and restores them), so it is meant for the CLI
 and tests, not for concurrent use. It needs a source checkout: it reads the shared parity fixtures.
+Given a real chat model instead, every scenario without injected failures asks that model (scripts
+are ignored): the reliability runs use this.
 """
 
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +61,25 @@ class Scenario:
     known_failure: list[str] = field(default_factory=list)
     inject: dict[str, str] | None = None
     privacy: list[str] = field(default_factory=list)
+    #: The scenario's JSON as written, for uploading it elsewhere (a LangSmith dataset).
+    raw: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Scenario":
+        return cls(
+            id=data["id"],
+            lang=data["lang"],
+            tags=data.get("tags", []),
+            turns=data["turns"],
+            candidate_pool=data.get("candidatePool"),
+            persons=data.get("persons"),
+            model=data.get("model"),
+            known_issue=data.get("knownIssue"),
+            known_failure=data.get("knownFailure", []),
+            inject=data.get("inject"),
+            privacy=data.get("privacy", []),
+            raw=data,
+        )
 
 
 @dataclass(frozen=True)
@@ -160,25 +181,10 @@ def _dependency(scripted: ScriptedModel | None):
 
 
 def load_scenarios(directory: Path = SCENARIOS_DIR) -> list[Scenario]:
-    scenarios = []
-    for path in sorted(Path(directory).glob("*.json")):
-        data = json.loads(path.read_text(encoding="utf-8"))
-        scenarios.append(
-            Scenario(
-                id=data["id"],
-                lang=data["lang"],
-                tags=data.get("tags", []),
-                turns=data["turns"],
-                candidate_pool=data.get("candidatePool"),
-                persons=data.get("persons"),
-                model=data.get("model"),
-                known_issue=data.get("knownIssue"),
-                known_failure=data.get("knownFailure", []),
-                inject=data.get("inject"),
-                privacy=data.get("privacy", []),
-            )
-        )
-    return scenarios
+    return [
+        Scenario.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        for path in sorted(Path(directory).glob("*.json"))
+    ]
 
 
 @contextmanager
@@ -249,7 +255,9 @@ def _injected_faults(scenario: Scenario) -> Iterator[None]:
     os.environ.update(environment)
     previous = {key: app.dependency_overrides.get(key) for key in (outbound_transport, model_retry_policy)}
     app.dependency_overrides[outbound_transport] = lambda: fault_transport(inject)
-    app.dependency_overrides[model_retry_policy] = lambda: RetryPolicy(base_delay_seconds=0, budget_seconds=2)
+    if inject:
+        # Failing fakes fail fast; a real model keeps the service's own retry budget.
+        app.dependency_overrides[model_retry_policy] = lambda: RetryPolicy(base_delay_seconds=0, budget_seconds=2)
     try:
         yield
     finally:
@@ -265,13 +273,13 @@ def _injected_faults(scenario: Scenario) -> Iterator[None]:
                 os.environ[name] = value
 
 
-def _run_one(client: TestClient, scenario: Scenario, defaults: dict[str, Any]) -> _ScenarioRun:
+def _run_one(client: TestClient, scenario: Scenario, defaults: dict[str, Any], model: Any = None) -> _ScenarioRun:
     run, earlier_exclusions = _ScenarioRun(), []
-    scripted = ScriptedModel(scenario.model) if scenario.model else None
+    real_model = model is not None and not scenario.inject
+    scripted = ScriptedModel(scenario.model) if scenario.model and not real_model else None
     model_fault = (scenario.inject or {}).get("model")
-    app.dependency_overrides[configured_chat_model] = _dependency(
-        FailingModel(model_fault) if model_fault else scripted
-    )
+    chat_model = model if real_model else FailingModel(model_fault) if model_fault else scripted
+    app.dependency_overrides[configured_chat_model] = _dependency(chat_model)
     with _injected_faults(scenario):
         exchanges = _replay(client, scenario, defaults)
     for index, (turn, response, problem) in enumerate(exchanges, start=1):
@@ -343,39 +351,68 @@ def _fails_as_known(scenario: Scenario, run: _ScenarioRun) -> bool:
     )
 
 
-def run_scenarios(scenarios: list[Scenario]) -> Scorecard:
+@dataclass
+class Outcome:
+    """One scenario's result and how it counts: `gating`, `known` (fails as its known issue says) or
+    `fixed` (a known issue that now passes). A known issue failing any other way is gating."""
+
+    scenario: Scenario
+    run: _ScenarioRun
+    status: str
+
+
+def _settle(scenario: Scenario, run: _ScenarioRun) -> Outcome:
+    if scenario.known_issue and run.passed:
+        return Outcome(scenario, run, "fixed")
+    if scenario.known_issue and _fails_as_known(scenario, run):
+        return Outcome(scenario, run, "known")
+    if scenario.known_issue:
+        new = "; ".join(f"turn {f.turn} [{f.evaluator}]: {f.reason}" for f in run.failures)
+        run.failures = [
+            Failure(scenario.id, 0, "known_issue", f"{scenario.known_issue} failed for a new reason: {new}")
+        ]
+    return Outcome(scenario, run, "gating")
+
+
+@contextmanager
+def scenario_runner(model: Any = None) -> Iterator[Callable[[Scenario], Outcome]]:
+    """The agent in process, ready to play scenarios one at a time (deterministic unless given a model)."""
     if not PARITY_FIXTURES.exists():
         raise FileNotFoundError(f"reel-eval needs a source checkout; {PARITY_FIXTURES} is missing")
     defaults = json.loads(PARITY_FIXTURES.read_text(encoding="utf-8"))
-    scorecard = Scorecard(passes={evaluator.__name__.removeprefix("evaluate_"): [0, 0] for evaluator in EVALUATORS})
     with _deterministic_agent() as client:
+        yield lambda scenario: _settle(scenario, _run_one(client, scenario, defaults, model))
+
+
+def _add(scorecard: Scorecard, outcome: Outcome) -> None:
+    scenario, run = outcome.scenario, outcome.run
+    if outcome.status == "fixed":
+        scorecard.fixed_known_issues.append(scenario.id)
+        return
+    if outcome.status == "known":
+        reasons = [f"turn {f.turn} [{f.evaluator}]: {f.reason}" for f in run.failures]
+        scorecard.known_failures.append(KnownFailure(scenario.id, scenario.known_issue, reasons))
+        return
+    scorecard.failures += run.failures
+    scorecard.scenarios += 1
+    scorecard.passed_scenarios += run.passed
+    scorecard.turns += run.turns
+    scorecard.successful_turns += run.successful_turns
+    scorecard.graceful_fallbacks[0] += run.graceful_fallbacks[0]
+    scorecard.graceful_fallbacks[1] += run.graceful_fallbacks[1]
+    for name, (passed, applied) in run.passes.items():
+        tally = scorecard.passes.setdefault(name, [0, 0])
+        tally[0] += passed
+        tally[1] += applied
+    for tag in scenario.tags:
+        tally = scorecard.by_tag.setdefault(tag, [0, 0])
+        tally[0] += run.passed
+        tally[1] += 1
+
+
+def run_scenarios(scenarios: list[Scenario], model: Any = None) -> Scorecard:
+    scorecard = Scorecard(passes={evaluator.__name__.removeprefix("evaluate_"): [0, 0] for evaluator in EVALUATORS})
+    with scenario_runner(model) as run:
         for scenario in scenarios:
-            run = _run_one(client, scenario, defaults)
-            if scenario.known_issue and run.passed:
-                scorecard.fixed_known_issues.append(scenario.id)
-                continue
-            if scenario.known_issue and _fails_as_known(scenario, run):
-                reasons = [f"turn {f.turn} [{f.evaluator}]: {f.reason}" for f in run.failures]
-                scorecard.known_failures.append(KnownFailure(scenario.id, scenario.known_issue, reasons))
-                continue
-            if scenario.known_issue:
-                new = "; ".join(f"turn {f.turn} [{f.evaluator}]: {f.reason}" for f in run.failures)
-                run.failures = [
-                    Failure(scenario.id, 0, "known_issue", f"{scenario.known_issue} failed for a new reason: {new}")
-                ]
-            scorecard.failures += run.failures
-            scorecard.scenarios += 1
-            scorecard.passed_scenarios += run.passed
-            scorecard.turns += run.turns
-            scorecard.successful_turns += run.successful_turns
-            scorecard.graceful_fallbacks[0] += run.graceful_fallbacks[0]
-            scorecard.graceful_fallbacks[1] += run.graceful_fallbacks[1]
-            for name, (passed, applied) in run.passes.items():
-                tally = scorecard.passes.setdefault(name, [0, 0])
-                tally[0] += passed
-                tally[1] += applied
-            for tag in scenario.tags:
-                tally = scorecard.by_tag.setdefault(tag, [0, 0])
-                tally[0] += run.passed
-                tally[1] += 1
+            _add(scorecard, run(scenario))
     return scorecard
